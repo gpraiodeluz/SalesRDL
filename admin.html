@@ -174,6 +174,66 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
       const txt = `Olá${first ? ', ' + first : ''}! Aqui é do grupo Raio de Luz. Recebemos o seu pedido ${num(o.number)}:\n\n${itens}\n\nTotal: ${R(o.total)}\nPagamento: ${payLabel(o)}\n\nEstá tudo certo com o pedido? Responda SIM para confirmar ou me diga o que precisa ajustar.`;
       return `https://wa.me/${waNum(o.whatsapp)}?text=${encodeURIComponent(txt)}`;
     }
+    /* ---------- disparo de mensagens no WhatsApp (cobrança e pedido pronto) ---------- */
+    const MSG_DEF = {
+      cobranca: 'Olá, {nome}! Aqui é do grupo Raio de Luz.\n\nSeu pedido {pedido} ainda está aguardando pagamento:\n\n{itens}\n\nTotal: {total}\n\n{pix}\n\nAssim que pagar, é só mandar o comprovante aqui. Obrigado!',
+      pronto: 'Olá, {nome}! Boa notícia: seu pedido {pedido} está pronto!\n\n{itens}\n\nA entrega será no grupo no próximo final de semana, {fimdesemana}.{local}{dinheiro}\n\nQualquer dúvida é só chamar aqui. Até lá!'
+    };
+    const WA_TIPO = { cobranca: 'Cobrar pagamento', pronto: 'Avisar que está pronto' };
+    // próximo sábado e domingo (se hoje já for sábado ou domingo, pega o fim de semana seguinte)
+    function proxFds(from = new Date()) {
+      const sab = new Date(from); sab.setHours(0, 0, 0, 0); sab.setDate(sab.getDate() + ((6 - sab.getDay() + 7) % 7 || 7));
+      const dom = new Date(sab); dom.setDate(sab.getDate() + 1);
+      const f = d => d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+      return `sábado (${f(sab)}) ou domingo (${f(dom)})`;
+    }
+    let disparo = null, fdsTxt = '';
+    const precisaCobrar = o => o.status === 'pedido_realizado' && o.payment_method !== 'dinheiro' && !['approved', 'in_process'].includes(o.mp_status);
+    const isDin = o => o.payment_method === 'dinheiro';
+    // pedido em dinheiro não passa por "pagamento confirmado": pode ser avisado como pronto em qualquer etapa antes da entrega
+    const podeAvisar = o => o.status === 'pronto_para_entrega' || (isDin(o) && !DONE.includes(o.status));
+    const nextSt = o => isDin(o) && o.status === 'pedido_realizado' ? 'preparando' : NEXT[o.status];
+    let incDin = true;
+    const alvo = t => rows.filter(o => t === 'cobranca' ? precisaCobrar(o) : (o.status === 'pronto_para_entrega' || (incDin && podeAvisar(o)))).sort((a, b) => a.number - b.number);
+    // registro de envio fica só neste navegador (para saber quem já recebeu)
+    const sentGet = () => { try { return JSON.parse(localStorage.getItem('wa_sent') || '{}') } catch { return {} } };
+    const sentAt = (t, o) => sentGet()[`${t}:${o.id}:${o.status}`];
+    function markSent(k) { try { const m = sentGet(); m[k] = Date.now(); localStorage.setItem('wa_sent', JSON.stringify(m)) } catch { } }
+    function pixTxt(o) {
+      if (!S.pix_key) return `Para pagar, fale com a gente por aqui.`;
+      const shown = S.pix_type === 'phone' ? fmtPhone(S.pix_key) : S.pix_key;
+      let code = ''; try { code = pixPayload({ type: S.pix_type, key: S.pix_key, name: S.pix_name, city: S.pix_city, amount: o.total, txid: 'RL' + String(o.number).padStart(4, '0') }) } catch { }
+      return `Pague por PIX:\nChave (${PIXTYPE[S.pix_type] || 'PIX'}): ${shown}\nFavorecido: ${S.pix_name || ''}` + (code ? `\n\nOu use o PIX copia e cola (já com o valor):\n${code}` : '');
+    }
+    function waText(t, o) {
+      const first = String(o.customer_name || '').trim().split(/\s+/)[0] || '';
+      const itens = o.items.map(i => `${i.qtd}x ${i.produto}${i.tamanho && i.tamanho !== 'Único' ? ' (' + i.tamanho + ')' : ''}`).join('\n');
+      const local = (S.pickup_place || '').trim();
+      const v = { nome: first, pedido: num(o.number), itens, total: R(o.total), pix: t === 'cobranca' ? pixTxt(o) : '', fimdesemana: fdsTxt || proxFds(), local: local ? ' ' + local : '',
+        dinheiro: t === 'pronto' && isDin(o) ? `\n\nComo você escolheu pagar em dinheiro, lembre de levar ${R(o.total)} no dia da entrega (de preferência trocado).` : '' };
+      const tpl = (S['msg_' + t] || '').trim() || MSG_DEF[t];
+      let txt = tpl.replace(/\{(\w+)\}/g, (m, k) => k in v ? v[k] : m);
+      if (v.dinheiro && !tpl.includes('{dinheiro}')) txt += v.dinheiro; // modelo antigo sem o campo: o lembrete vai no final
+      return txt;
+    }
+    const waLink = (t, o) => `https://wa.me/${waNum(o.whatsapp)}?text=${encodeURIComponent(waText(t, o))}`;
+    const waBtn = (t, o, cls = 'b2') => `<a class="${cls}" data-wa="${t}:${o.id}:${o.status}" href="${e(waLink(t, o))}" target="_blank" rel="noopener">${WA_TIPO[t]}${sentAt(t, o) ? ' (enviado)' : ''}</a>`;
+    function disparoHtml() {
+      const nc = alvo('cobranca').length, np = alvo('pronto').length;
+      let h = `<div class="box"><b>Disparar mensagens no WhatsApp</b><div class="bar" style="margin:10px 0 0">
+        <button class="${disparo === 'cobranca' ? 'b2 on' : 'b2'}" data-a="disparo" data-v="cobranca">Cobrar pagamentos (${nc})</button>
+        <button class="${disparo === 'pronto' ? 'b2 on' : 'b2'}" data-a="disparo" data-v="pronto">Avisar pedidos prontos (${np})</button></div>`;
+      if (disparo) {
+        const l = alvo(disparo), pend = l.filter(o => !sentAt(disparo, o)).length;
+        h += `<p class="m" style="margin:10px 0">${disparo === 'cobranca' ? 'Pedidos aguardando pagamento (PIX ou cartão não aprovado). A mensagem leva a chave PIX e o código copia e cola com o valor do pedido.' : 'Pedidos com status "Pronto para entrega". Ao entregar, marque como entregue.'}
+          Cada clique abre o WhatsApp com a mensagem pronta; é só apertar enviar e voltar aqui para o próximo.</p>`
+          + (disparo === 'pronto' ? `<label class="chk" style="margin-bottom:10px"><input type="checkbox" data-incdin ${incDin ? 'checked' : ''}> Incluir pedidos em dinheiro na entrega, mesmo que ainda não estejam marcados como "Pronto para entrega" (a mensagem lembra de levar o dinheiro)</label><label style="margin-bottom:10px">Quando será a entrega (vai na mensagem)<input data-fds value="${e(fdsTxt || proxFds())}"></label>` : '')
+          + (l.length ? `<div class="bar" style="margin:0 0 8px"><button class="btn" data-a="wa-next"${pend ? '' : ' disabled'}>Enviar próximo (${pend} de ${l.length} faltando)</button><button class="b2" data-a="wa-reset">Recomeçar lista</button></div>`
+            + l.map(o => { const s = sentAt(disparo, o); return `<div class="orow"><span class="tag ${s ? 'ok' : 'warn'}">${s ? 'Enviado ' + new Date(s).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : 'Não enviado'}</span><span>${num(o.number)} · ${e(o.customer_name)} · ${R(o.total)}</span>${isDin(o) ? '<span class="tag">dinheiro</span>' : ''}${waBtn(disparo, o)}</div>` }).join('')
+            : '<p class="m">Nenhum pedido nesta situação.</p>');
+      }
+      return h + '</div>';
+    }
     /* ---------- editar pedido e histórico ---------- */
     const MPLOCK = ['approved', 'in_process', 'pending'];
     async function fetchHist(id) {
@@ -230,8 +290,9 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
       <div>${o.items.map(i => `${e(i.qtd)}x ${e(i.produto)} (${e(i.tamanho)})${i.encomenda ? ' <span class="tag">encomenda</span>' : ''}`).join('<br>')}</div>
       <div>Total: <b>${R(o.total)}</b> · <a href="https://wa.me/55${e(o.whatsapp.replace(/\D/g, '').replace(/^55(?=\d{11}$)/, ''))}" target="_blank" rel="noopener">${e(o.whatsapp)}</a>${o.email ? ' · ' + e(o.email) : ''}</div>
       ${o.notes ? `<small>Obs: ${e(o.notes)}</small>` : ''}
-      <div class="bar" style="margin:0">${NEXT[o.status] ? `<button class="btn" data-a="next" data-id="${o.id}">${NEXTLBL[NEXT[o.status]]}</button>` : ''}
+      <div class="bar" style="margin:0">${nextSt(o) ? `<button class="btn" data-a="next" data-id="${o.id}">${NEXTLBL[nextSt(o)]}</button>` : ''}
       ${c ? '' : `<a class="btn dark" data-confirm href="${confirmLink(o)}" target="_blank" rel="noopener" style="text-decoration:none">Pedir confirmação no WhatsApp</a>`}
+      ${precisaCobrar(o) ? waBtn('cobranca', o) : ''}${podeAvisar(o) ? waBtn('pronto', o) : ''}
       <select data-st="${o.id}" aria-label="Alterar status"${c ? ' disabled' : ''}>${Object.entries(ST).map(([k, v]) => `<option value="${k}"${k === o.status ? ' selected' : ''}>${v}</option>`).join('')}</select>
       ${c ? '' : `<button class="b2" data-a="oedit" data-id="${o.id}">Editar pedido</button>`}<button class="b2" data-a="ohist" data-id="${o.id}">${hopen[o.id] ? 'Ocultar histórico' : 'Histórico'}</button>
       ${c ? `<button class="b2 red" data-a="delo" data-id="${o.id}">Excluir pedido</button><small>Cancelado: não pode mais ser alterado.</small>` : ''}</div>${hopen[o.id] ? histHtml(o.id) : ''}</div>`;
@@ -250,6 +311,7 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
         <div class="stat"><small>Entregues</small><b>${R(sum(dl))}</b><small>${dl.length} pedido(s)</small></div>
         <div class="stat"><small>Total recebido</small><b>${R(sum(pd) + sum(dl))}</b><small>pagos + entregues</small></div></div>
       <div class="box"><b>Itens dos pedidos pendentes (para separar)</b><br>${Object.keys(sep).length ? Object.entries(sep).map(([k, q]) => `${q}x ${e(k)}`).join('<br>') : '<span class="m">Nada pendente.</span>'}</div>
+      ${disparoHtml()}
       <div class="bar"><input type="search" data-q placeholder="Buscar por nome, número ou WhatsApp" aria-label="Buscar pedido" value="${e(busca)}" style="flex:1;min-width:200px">
       <select data-f aria-label="Filtrar por status">${['pendentes', 'todos', ...Object.keys(ST)].map(k => `<option value="${k}"${k === filtro ? ' selected' : ''}>${ST[k] || k[0].toUpperCase() + k.slice(1)}</option>`).join('')}</select>
       <button class="btn" data-a="csv">Baixar CSV</button></div><div id="olist">${listHtml()}</div>`;
@@ -338,6 +400,11 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
       <label class="span2">Informações de entrega<textarea name="delivery_info" rows="2" maxlength="300">${e(S.delivery_info)}</textarea></label>
       <label class="span2">WhatsApp de contato (recebe os comprovantes)<input name="contact_whats" inputmode="tel" value="${e(fmtPhone(S.contact_whats))}" placeholder="(43) 99999-9999"></label>
       <label class="chk span2"><input type="checkbox" name="cash_enabled" ${S.cash_enabled === 'true' ? 'checked' : ''}> Oferecer pagamento em dinheiro (em mãos, na entrega)</label></div>
+      <hr style="border:0;border-top:1px solid var(--l);margin:16px 0"><b>Mensagens do WhatsApp</b><div class="fg" style="margin-top:10px">
+      <label class="span2">Local e horário da entrega no grupo (entra no aviso de pedido pronto)<input name="pickup_place" maxlength="200" value="${e(S.pickup_place)}" placeholder="Ex.: No encontro do grupo, às 19h, na igreja."></label>
+      <label class="span2">Mensagem de cobrança<textarea name="msg_cobranca" rows="6" maxlength="1500">${e(S.msg_cobranca || MSG_DEF.cobranca)}</textarea></label>
+      <label class="span2">Mensagem de pedido pronto<textarea name="msg_pronto" rows="6" maxlength="1500">${e(S.msg_pronto || MSG_DEF.pronto)}</textarea></label>
+      <small class="span2">Campos que são trocados automaticamente: {nome} (primeiro nome), {pedido}, {itens}, {total}, {pix} (chave e PIX copia e cola com o valor), {dinheiro} (lembrete de levar o valor em dinheiro, só aparece em pedidos pagos na entrega), {fimdesemana} (datas do próximo sábado e domingo) e {local}. Apague todo o texto de uma mensagem para voltar ao modelo padrão.</small></div>
       <hr style="border:0;border-top:1px solid var(--l);margin:16px 0"><b>Cartão parcelado (Mercado Pago)</b><div class="fg" style="margin-top:10px">
       <label class="chk span2"><input type="checkbox" name="mp_enabled" ${S.mp_enabled === 'true' ? 'checked' : ''}> Oferecer pagamento no cartão na loja</label>
       <label>Máximo de parcelas oferecidas<input name="mp_max_installments" type="number" min="1" max="12" value="${e(S.mp_max_installments || '12')}"></label>
@@ -364,12 +431,17 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
     /* ---------- ações ---------- */
     async function run(q, msg) { const { error } = await q; if (error) toast((msg || 'Erro') + ': ' + error.message); await load(); return !error }
     app.addEventListener('click', async ev => {
+      const w = ev.target.closest('[data-wa]');
+      if (w) { markSent(w.dataset.wa); setTimeout(draw, 400); return }
       const b = ev.target.closest('[data-a]'); if (!b) return; const a = b.dataset.a, id = b.dataset.id, p = prods.find(x => x.id == id);
       if (a === 'in') sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.href } });
       else if (a === 'out') { await sb.auth.signOut(); location.reload() }
       else if (a === 'tab') { if ((edit.added || []).length) await discardAdded(); tab = b.dataset.v; draw() }
       else if (a === 'csv') csv();
-      else if (a === 'next') { const o = rows.find(x => x.id === id); run(sb.from('orders').update({ status: NEXT[o.status] }).eq('id', id), 'Não foi possível atualizar') }
+      else if (a === 'disparo') { disparo = disparo === b.dataset.v ? null : b.dataset.v; draw() }
+      else if (a === 'wa-next') { const o = alvo(disparo).find(x => !sentAt(disparo, x)); if (o) { window.open(waLink(disparo, o), '_blank', 'noopener'); markSent(`${disparo}:${o.id}:${o.status}`); draw() } }
+      else if (a === 'wa-reset') { if (confirm('Marcar todos desta lista como não enviados?')) { const m = sentGet(); alvo(disparo).forEach(o => delete m[`${disparo}:${o.id}:${o.status}`]); try { localStorage.setItem('wa_sent', JSON.stringify(m)) } catch { } draw() } }
+      else if (a === 'next') { const o = rows.find(x => x.id === id); run(sb.from('orders').update({ status: nextSt(o) }).eq('id', id), 'Não foi possível atualizar') }
       else if (a === 'oedit') { const o = rows.find(x => x.id === id); oedit = { id, nome: o.customer_name, whats: o.whatsapp, email: o.email || '', obs: o.notes || '', locked: MPLOCK.includes(o.mp_status), items: o.items.map(i => ({ id: i.id, tamanho: i.tamanho, qtd: i.qtd, produto: i.produto })) }; draw() }
       else if (a === 'oedit-cancel') { oedit = null; draw() }
       else if (a === 'oi-add') { snapO(); const p0 = prods.find(x => x.active !== false) || prods[0]; if (!p0) return toast('Cadastre um produto primeiro'); oedit.items.push({ id: p0.id, tamanho: variantsOf(p0)[0] || '', qtd: 1, produto: p0.name }); draw() }
@@ -400,6 +472,7 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
     }
     app.addEventListener('input', ev => {
       const t = ev.target;
+      if (t.matches('[data-fds]')) { fdsTxt = t.value; return }
       if (t.matches('[data-q]')) { busca = t.value; document.getElementById('olist').innerHTML = listHtml() }
       else if (t.name === 'contact_whats') t.value = fmtPhone(t.value);
     });
@@ -413,6 +486,8 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
       else if (t.matches('[data-foto]')) uploadMany(t);
       else if (t.name === 'mto') { snapEdit(); draw() }
       else if (t.matches('[data-f]')) { filtro = t.value; draw() }
+      else if (t.matches('[data-fds]')) draw();
+      else if (t.matches('[data-incdin]')) { incDin = t.checked; draw() }
       else if (t.matches('[data-st]')) {
         if (t.value === 'cancelado' && !confirm('Cancelar o pedido? Depois disso ele não poderá mais ser alterado e o estoque volta.')) { draw(); return }
         run(sb.from('orders').update({ status: t.value }).eq('id', t.dataset.st), 'Não foi possível atualizar');
@@ -452,7 +527,8 @@ const variantKey = (c, s) => c ? c + ' / ' + s : s;
         if ((newKey !== oldKey || f.pix_type !== S.pix_type) && !confirm('Os próximos pagamentos serão feitos para a chave:\n\n' + newKey + '\n\nConfirma?')) return;
         const rows2 = [['store_open', f.store_open ? 'true' : 'false'], ['notice', f.notice.trim()], ['delivery_info', f.delivery_info.trim()], ['contact_whats', digits(f.contact_whats)],
         ['cash_enabled', f.cash_enabled ? 'true' : 'false'], ['mp_enabled', f.mp_enabled ? 'true' : 'false'], ['mp_fee_pct', String(Math.min(30, Math.max(0, parseFloat(String(f.mp_fee_pct).replace(',', '.')) || 0)))], ['mp_max_installments', String(Math.min(12, Math.max(1, parseInt(f.mp_max_installments) || 12)))],
-        ['pix_type', f.pix_type], ['pix_key', f.pix_type === 'phone' ? digits(f.pix_key) : f.pix_key.trim()], ['pix_name', f.pix_name.trim()], ['pix_city', f.pix_city.trim()]].map(([key, value]) => ({ key, value }));
+        ['pix_type', f.pix_type], ['pix_key', f.pix_type === 'phone' ? digits(f.pix_key) : f.pix_key.trim()], ['pix_name', f.pix_name.trim()], ['pix_city', f.pix_city.trim()],
+        ['pickup_place', (f.pickup_place || '').trim()], ...['cobranca', 'pronto'].map(k => { const v = String(f['msg_' + k] || '').replace(/\r\n?/g, '\n').trim(); return ['msg_' + k, v === MSG_DEF[k] ? '' : v] })].map(([key, value]) => ({ key, value }));
         const { error } = await sb.from('settings').upsert(rows2);
         if (error) return toast('Não foi possível salvar: ' + error.message);
         await load(); toast('Configurações salvas');
